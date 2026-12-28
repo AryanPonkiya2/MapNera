@@ -11,7 +11,7 @@ MapNera is a location-based business finder and public contact discovery web app
 - **Contact Enrichment**: Fetch Place Details from Geoapify and extract publicly listed emails, phone numbers, and social links (LinkedIn, Facebook, Instagram, Twitter/X, YouTube) from official business websites.
 - **Batch Enrichment & Export**: Enrich up to 15 businesses concurrently and export displayed results to CSV.
 - **Interactive Map**: Leaflet map with marker clustering, category-colored pins, contact filters (`All`, `Has Phone`, `Has Email`, `Has Socials`), and 7 map styles (5 proxied Geoapify styles, Esri Satellite, and OpenStreetMap).
-- **Community Submissions & Admin Review**: Signed-in users can submit missing business locations; admins can verify websites, edit fields, approve/reject requests, or publish custom listings directly at `/admin`.
+- **Community Submissions, Admin Review & Contact Editor**: Signed-in users can submit missing business locations; admins can verify websites, edit fields, approve/reject requests, publish or remove custom listings, and add, edit, or remove contact details for any present company on the map at `/admin`.
 - **Dual Database Support**: Uses PostgreSQL when `DATABASE_URL` is configured (e.g., Neon) and falls back to local SQLite (`instance/businesses.db`).
 
 ---
@@ -44,6 +44,11 @@ Public users can browse without an account, while clicking **Add Business** open
 Administrators sign in at `/admin` to review pending user submissions, preview pins, run **Scan Website** contact verification, edit fields if needed, and approve, reject, or delete requests. Admins can also publish or remove custom business listings directly on the live map.
 
 ![Admin Dashboard](docs/screenshots/06-admin-panel.png)
+
+### 2.6 Managing Contact Details for Existing Companies
+Inside the Admin Panel's **Company Contacts** tab (or via **Edit Contacts** on **Published on Map** cards), administrators can search any company currently present on the map, pre-fill or scan its official website, and add, edit, or remove phone numbers, emails, websites, opening hours, and social profiles. Edits apply immediately across live searches, details drawers, filters, and CSV exports, and Geoapify overrides can be reverted at any time.
+
+![Admin Company Contacts Tab](docs/screenshots/07-admin-company-contacts.png)
 
 ---
 
@@ -102,11 +107,11 @@ sequenceDiagram
 | `services/geoapify_service.py` | Geoapify Geocoding, Places (`circle` / `rect` / 2x2 grid), and Place Details client. |
 | `services/website_scraper.py` | Polite HTML/JSON-LD contact scraper with SSRF checks and `robots.txt` compliance. |
 | `services/cache_service.py` | 24-hour `business_cache` store for enriched business payloads. |
-| `services/directory_service.py` | User auth, business submission requests, admin moderation, and `custom_businesses` queries. |
+| `services/directory_service.py` | User auth, business submission requests, admin moderation, `custom_businesses` queries, and `business_contact_overrides` storage. |
 | `templates/index.html` | Main search interface, map workspace, details drawer, and auth/request modals. |
-| `templates/admin.html` | Admin dashboard UI for reviewing submissions and managing custom listings. |
+| `templates/admin.html` | Admin dashboard UI for reviewing submissions, managing custom listings, and editing company contacts. |
 | `static/js/app.js` | Frontend map, search, filtering, batch enrichment, CSV export, and user request logic. |
-| `static/js/admin.js` | Frontend logic for the admin review queue and direct business publishing. |
+| `static/js/admin.js` | Frontend logic for the admin review queue, direct business publishing, and live company contact editing. |
 | `static/css/style.css` | Application styling and responsive layout. |
 | `requirements.txt` | Python dependencies (`Flask`, `requests`, `beautifulsoup4`, `python-dotenv`, `gunicorn`, `psycopg[binary]`). |
 | `Procfile` / `render.yaml` | Production Gunicorn startup and Render deployment configuration. |
@@ -121,6 +126,7 @@ Tables are created automatically on startup by `cache_service.init_cache()` and 
 - **`users`**: Stores registered accounts (`id`, `name`, `email`, `password_hash`, `role` as `user` or `admin`, `created_at`). A default admin account is seeded/synced from environment variables on startup.
 - **`business_requests`**: Stores user-submitted business requests (`user_id`, `name`, `category_key`, `address`, `lat`, `lon`, contact fields, `socials_json`, `status`, `admin_note`, `reviewed_at`, `reviewed_by`). Standard users are limited to 20 pending requests.
 - **`custom_businesses`**: Stores approved or admin-created listings (`place_id` prefixed with `custom_`, `request_id`, business fields, `category_label`, `created_at`) that are merged into search results.
+- **`business_contact_overrides`**: Stores admin additions, edits, and explicit removals of `phone`, `email`, `website`, `socials_json`, and `opening_hours` keyed by `place_id` so updates appear live across searches, details drawers, and CSV exports.
 
 ---
 
@@ -157,6 +163,12 @@ Tables are created automatically on startup by `cache_service.init_cache()` and 
 - `GET /api/admin/custom-businesses` — List all published custom businesses.
 - `POST /api/admin/custom-businesses` — Publish a custom business directly without a user request.
 - `DELETE /api/admin/custom-businesses/<place_id>` — Remove a published custom business from the map.
+- `GET /api/admin/companies/search` — Search present companies across live Geoapify results, custom listings, saved overrides, and cache.
+- `GET /api/admin/company-contacts` — List all saved admin contact overrides alongside dashboard stats.
+- `GET /api/admin/company-contacts/<place_id>` — Fetch current contact details and override status for a company.
+- `PUT /api/admin/company-contacts/<place_id>` — Add, edit, or clear contact details for any Geoapify or custom company.
+- `DELETE /api/admin/company-contacts/<place_id>` — Revert a Geoapify contact override to original data (or clear contacts on a custom business).
+- `POST /api/admin/scrape-website` — Scrape public contacts from a website URL while editing a company in the Admin Panel.
 
 ---
 

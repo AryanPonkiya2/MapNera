@@ -25,10 +25,12 @@ Public users can browse and search freely without signing in. When a business is
 
 ![Request to Add a Business Modal](docs/screenshots/05-add-business-modal.png)
 
-### 4. Admin Moderation & Live Directory Publishing
-Administrators sign in at `/admin` to review incoming user requests, preview submitted pins on a map, run **Scan Website** to verify public contact details, edit fields before approval, reject spam, delete entries, or publish and remove custom locations directly on the live map for all users.
+### 4. Admin Moderation & Company Contact Editing
+Administrators sign in at `/admin` to review incoming user requests, preview submitted pins on a map, run **Scan Website** to verify public contact details, publish or remove custom locations, and use the **Company Contacts** tab to search any existing company on the map and **add, edit, or remove** its phone, email, website, opening hours, and social profiles live for all users.
 
 ![MapNera Admin Panel](docs/screenshots/06-admin-panel.png)
+
+![Admin Company Contacts Editor](docs/screenshots/07-admin-company-contacts.png)
 
 ## Project Structure
 
