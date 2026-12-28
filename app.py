@@ -10,6 +10,7 @@ from typing import Any, Optional
 import requests
 from dotenv import load_dotenv
 from flask import Flask, Response, jsonify, render_template, request, session
+from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from requests.adapters import HTTPAdapter
 from werkzeug.middleware.proxy_fix import ProxyFix
 
@@ -26,6 +27,22 @@ app.config["SESSION_COOKIE_SECURE"] = (
     os.getenv("RENDER", "").lower() == "true"
     or os.getenv("SESSION_COOKIE_SECURE") == "1"
 )
+
+MOBILE_TOKEN_MAX_AGE_S = 60 * 60 * 24 * 30  # 30 days
+
+
+@app.after_request
+def _add_mobile_cors_headers(response: Response) -> Response:
+    """Allow React Native / Expo clients to call API endpoints with Authorization headers."""
+    origin = request.headers.get("Origin")
+    if origin:
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Vary"] = "Origin"
+    else:
+        response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
+    return response
 
 cache_service.init_cache()
 directory_service.init_directory_db()
@@ -227,7 +244,33 @@ def _fetch_and_enrich_business(place_id: str, refresh: bool = False) -> dict[str
     return _apply_contact_override(merged, override)
 
 
+def _issue_auth_token(user_id: int) -> str:
+    """Create a signed bearer token for native mobile clients (Expo SecureStore)."""
+    serializer = URLSafeTimedSerializer(app.secret_key, salt="mapnera-mobile-auth")
+    return serializer.dumps({"uid": int(user_id)})
+
+
+def _verify_auth_token(token: str) -> Optional[int]:
+    """Verify a bearer token and return user_id if valid and unexpired."""
+    if not token:
+        return None
+    serializer = URLSafeTimedSerializer(app.secret_key, salt="mapnera-mobile-auth")
+    try:
+        data = serializer.loads(token, max_age=MOBILE_TOKEN_MAX_AGE_S)
+        uid = data.get("uid")
+        return int(uid) if uid is not None else None
+    except (BadSignature, SignatureExpired, TypeError, ValueError):
+        return None
+
+
 def _get_current_user() -> Optional[dict[str, Any]]:
+    auth_header = (request.headers.get("Authorization") or "").strip()
+    if auth_header.lower().startswith("bearer "):
+        token = auth_header[7:].strip()
+        token_uid = _verify_auth_token(token)
+        if token_uid is not None:
+            return directory_service.get_user_by_id(token_uid)
+
     user_id = session.get("user_id")
     if not user_id:
         return None
@@ -713,7 +756,8 @@ def api_auth_signup():
         return jsonify({"error": str(exc)}), 409
 
     session["user_id"] = user["id"]
-    return jsonify({"authenticated": True, "user": user}), 201
+    token = _issue_auth_token(user["id"])
+    return jsonify({"authenticated": True, "user": user, "token": token}), 201
 
 
 @app.post("/api/auth/login")
@@ -730,7 +774,8 @@ def api_auth_login():
         return jsonify({"error": "Invalid email or password."}), 401
 
     session["user_id"] = user["id"]
-    return jsonify({"authenticated": True, "user": user})
+    token = _issue_auth_token(user["id"])
+    return jsonify({"authenticated": True, "user": user, "token": token})
 
 
 @app.post("/api/auth/logout")
@@ -1216,4 +1261,6 @@ def api_admin_scrape_website():
 
 if __name__ == "__main__":
     debug_mode = os.getenv("FLASK_DEBUG", "0") == "1"
-    app.run(host="127.0.0.1", port=5000, debug=debug_mode)
+    host = (os.getenv("FLASK_HOST") or ("0.0.0.0" if debug_mode else "127.0.0.1")).strip()
+    port = int(os.getenv("PORT") or "5000")
+    app.run(host=host, port=port, debug=debug_mode)
