@@ -110,14 +110,47 @@ def _merge_business_details(
     }
 
 
+def _apply_contact_override(
+    biz: dict[str, Any], override: Optional[dict[str, Any]]
+) -> dict[str, Any]:
+    """Overlay authoritative admin contact edits (additions, edits, or removals) onto a business."""
+    if not override:
+        return biz
+    phone = override.get("phone")
+    email = override.get("email")
+    website = override.get("website")
+    opening_hours = override.get("opening_hours")
+    socials = override.get("socials") or {}
+
+    return {
+        **biz,
+        "website": website,
+        "phone": phone,
+        "email": email,
+        "opening_hours": opening_hours,
+        "contact": {
+            "phone": phone,
+            "phone_source": "Admin Updated" if phone else None,
+            "extra_phones": [],
+            "email": email,
+            "email_source": "Admin Updated" if email else None,
+            "extra_emails": [],
+        },
+        "socials": socials,
+        "enriched": True,
+        "admin_edited": True,
+    }
+
+
 def _hydrate_with_cache(businesses: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Attach any previously cached contact/social details onto search summary records."""
+    """Attach any cached contact/social details and admin overrides onto search records."""
     ids = [
         b["place_id"]
         for b in businesses
         if b.get("place_id") and not b.get("verified_custom")
     ]
     cached_map = cache_service.get_cached_businesses_map(ids)
+    overrides_map = directory_service.get_contact_overrides_map(ids)
     hydrated: list[dict[str, Any]] = []
     for biz in businesses:
         if biz.get("verified_custom"):
@@ -137,19 +170,18 @@ def _hydrate_with_cache(businesses: list[dict[str, Any]]) -> list[dict[str, Any]
                 "enriched": True,
                 "cached": True,
             }
-            hydrated.append(merged_item)
         else:
-            hydrated.append(
-                {
-                    **biz,
-                    "contact": {
-                        "phone": biz.get("phone"),
-                        "email": biz.get("email"),
-                    },
-                    "socials": biz.get("provider_socials") or {},
-                    "enriched": False,
-                }
-            )
+            merged_item = {
+                **biz,
+                "contact": {
+                    "phone": biz.get("phone"),
+                    "email": biz.get("email"),
+                },
+                "socials": biz.get("provider_socials") or {},
+                "enriched": False,
+            }
+        override = overrides_map.get(biz["place_id"])
+        hydrated.append(_apply_contact_override(merged_item, override))
     return hydrated
 
 
@@ -177,18 +209,22 @@ def _fetch_and_enrich_business(place_id: str, refresh: bool = False) -> dict[str
             )
         return custom
 
+    merged: Optional[dict[str, Any]] = None
     if not refresh:
         cached = cache_service.get_cached_business(place_id)
         if cached:
             cached["enriched"] = True
-            return cached
+            merged = cached
 
-    place = geoapify_service.get_place_details(place_id)
-    scraped = website_scraper.enrich_from_official_website(place.get("website"))
-    merged = _merge_business_details(place, scraped)
-    if not scraped.get("error"):
-        cache_service.set_cached_business(place_id, merged)
-    return merged
+    if merged is None:
+        place = geoapify_service.get_place_details(place_id)
+        scraped = website_scraper.enrich_from_official_website(place.get("website"))
+        merged = _merge_business_details(place, scraped)
+        if not scraped.get("error"):
+            cache_service.set_cached_business(place_id, merged)
+
+    override = directory_service.get_contact_override(place_id)
+    return _apply_contact_override(merged, override)
 
 
 def _get_current_user() -> Optional[dict[str, Any]]:
@@ -951,6 +987,231 @@ def api_admin_delete_custom_business(place_id: str):
     if not deleted:
         return jsonify({"error": "Business not found on map."}), 404
     return jsonify({"deleted": True, "stats": directory_service.get_request_stats()})
+
+
+@app.get("/api/admin/companies/search")
+def api_admin_search_companies():
+    """Search present companies across live map results, custom listings, overrides, and cache."""
+    _, err_resp = _require_admin()
+    if err_resp:
+        return err_resp
+
+    q = (request.args.get("q") or "").strip()
+    location = (request.args.get("location") or "").strip()
+
+    if location:
+        try:
+            if q:
+                result = geoapify_service.find_businesses_by_query(
+                    query_text=q,
+                    location_text=location,
+                    radius_m=5000,
+                    limit=30,
+                )
+            else:
+                result = geoapify_service.search_places(
+                    location_text=location,
+                    category_key="all",
+                    radius_m=3000,
+                    limit=50,
+                )
+            result["businesses"] = _hydrate_with_cache(result["businesses"])
+            center = result.get("query", {}).get("center")
+            if center:
+                custom_hits = directory_service.find_custom_businesses_in_circle(
+                    center["lat"],
+                    center["lon"],
+                    5000 if q else 3000,
+                    category_key="all",
+                    keyword=q or None,
+                )
+                _merge_custom_into_results(result, custom_hits)
+            return jsonify(
+                {
+                    "businesses": result["businesses"],
+                    "stats": directory_service.get_request_stats(),
+                }
+            )
+        except geoapify_service.GeoapifyConfigError as exc:
+            return jsonify({"error": str(exc)}), 500
+        except geoapify_service.GeoapifyNotFoundError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except geoapify_service.GeoapifyUpstreamError as exc:
+            return jsonify({"error": str(exc)}), 502
+
+    # Local directory + overrides + cached lookup when no area text is provided
+    kw = q.lower()
+    seen: dict[str, dict[str, Any]] = {}
+
+    for ov in directory_service.list_contact_overrides():
+        hay = f"{ov.get('name', '')} {ov.get('address', '')}".lower()
+        if kw and kw not in hay:
+            continue
+        seen[ov["place_id"]] = _apply_contact_override(
+            {
+                "place_id": ov["place_id"],
+                "name": ov["name"],
+                "category": ov.get("category") or "Business",
+                "address": ov.get("address") or "",
+                "lat": ov.get("lat"),
+                "lon": ov.get("lon"),
+            },
+            ov,
+        )
+
+    for cb in directory_service.list_custom_businesses():
+        hay = f"{cb.get('name', '')} {cb.get('address', '')} {cb.get('category', '')}".lower()
+        if kw and kw not in hay:
+            continue
+        seen.setdefault(cb["place_id"], cb)
+
+    for cached in cache_service.search_cached_businesses(q, limit=40):
+        pid = cached.get("place_id")
+        if pid and pid not in seen:
+            ov = directory_service.get_contact_override(pid)
+            seen[pid] = _apply_contact_override(cached, ov)
+
+    return jsonify(
+        {
+            "businesses": list(seen.values()),
+            "stats": directory_service.get_request_stats(),
+        }
+    )
+
+
+@app.get("/api/admin/company-contacts")
+def api_admin_list_company_contacts():
+    """List all saved admin contact overrides alongside stats."""
+    _, err_resp = _require_admin()
+    if err_resp:
+        return err_resp
+    return jsonify(
+        {
+            "overrides": directory_service.list_contact_overrides(),
+            "stats": directory_service.get_request_stats(),
+        }
+    )
+
+
+@app.get("/api/admin/company-contacts/<path:place_id>")
+def api_admin_get_company_contacts(place_id: str):
+    """Fetch current contact details and override state for any company."""
+    _, err_resp = _require_admin()
+    if err_resp:
+        return err_resp
+    try:
+        business = _fetch_and_enrich_business(place_id, refresh=False)
+    except geoapify_service.GeoapifyConfigError as exc:
+        return jsonify({"error": str(exc)}), 500
+    except geoapify_service.GeoapifyNotFoundError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except geoapify_service.GeoapifyUpstreamError as exc:
+        return jsonify({"error": str(exc)}), 502
+
+    is_custom = place_id.startswith("custom_")
+    has_override = False if is_custom else bool(directory_service.get_contact_override(place_id))
+    return jsonify(
+        {
+            "business": business,
+            "is_custom": is_custom,
+            "has_override": has_override,
+        }
+    )
+
+
+@app.put("/api/admin/company-contacts/<path:place_id>")
+def api_admin_update_company_contacts(place_id: str):
+    """Add, edit, or remove contact details on any present company."""
+    admin_user, err_resp = _require_admin()
+    if err_resp:
+        return err_resp
+
+    payload = request.get_json(silent=True) or {}
+    email_val = (payload.get("email") or "").strip().lower() or None
+    if email_val and not EMAIL_FORMAT_RE.match(email_val):
+        return jsonify({"error": "Please enter a valid email address."}), 400
+
+    contact_data = {
+        "name": (payload.get("name") or "").strip(),
+        "category": (payload.get("category") or "").strip() or None,
+        "address": (payload.get("address") or "").strip() or None,
+        "lat": payload.get("lat"),
+        "lon": payload.get("lon"),
+        "phone": (payload.get("phone") or "").strip() or None,
+        "email": email_val,
+        "website": _clean_optional_url(payload.get("website")),
+        "opening_hours": (payload.get("opening_hours") or "").strip() or None,
+        "socials": _extract_socials_from_payload(payload),
+    }
+
+    if place_id.startswith("custom_"):
+        updated = directory_service.update_custom_business_contacts(place_id, contact_data)
+        if not updated:
+            return jsonify({"error": "Published custom business not found."}), 404
+        return jsonify(
+            {
+                "business": updated,
+                "is_custom": True,
+                "has_override": False,
+                "stats": directory_service.get_request_stats(),
+            }
+        )
+
+    override = directory_service.upsert_contact_override(
+        place_id, admin_user["id"], contact_data
+    )
+    return jsonify(
+        {
+            "override": override,
+            "is_custom": False,
+            "has_override": True,
+            "stats": directory_service.get_request_stats(),
+        }
+    )
+
+
+@app.delete("/api/admin/company-contacts/<path:place_id>")
+def api_admin_delete_company_contacts(place_id: str):
+    """Revert an override (Geoapify company) or clear all contacts (custom company)."""
+    _, err_resp = _require_admin()
+    if err_resp:
+        return err_resp
+
+    if place_id.startswith("custom_"):
+        updated = directory_service.update_custom_business_contacts(
+            place_id,
+            {"phone": None, "email": None, "website": None, "opening_hours": None, "socials": {}},
+        )
+        if not updated:
+            return jsonify({"error": "Published custom business not found."}), 404
+        return jsonify(
+            {
+                "cleared": True,
+                "business": updated,
+                "stats": directory_service.get_request_stats(),
+            }
+        )
+
+    deleted = directory_service.delete_contact_override(place_id)
+    if not deleted:
+        return jsonify({"error": "No admin contact override exists for this company."}), 404
+    return jsonify({"reverted": True, "stats": directory_service.get_request_stats()})
+
+
+@app.post("/api/admin/scrape-website")
+def api_admin_scrape_website():
+    """Scrape public contacts from any website URL while editing a company in Admin Panel."""
+    _, err_resp = _require_admin()
+    if err_resp:
+        return err_resp
+
+    payload = request.get_json(silent=True) or {}
+    website = _clean_optional_url(payload.get("website"))
+    if not website:
+        return jsonify({"error": "Please enter a valid website URL to scan."}), 400
+
+    scraped = website_scraper.enrich_from_official_website(website)
+    return jsonify({"scraped": scraped, "website": website})
 
 
 if __name__ == "__main__":

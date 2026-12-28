@@ -82,3 +82,27 @@ def get_cached_businesses_map(place_ids: list[str]) -> dict[str, dict[str, Any]]
         except (ValueError, json.JSONDecodeError):
             continue
     return result
+
+
+def search_cached_businesses(keyword: str = "", limit: int = 40) -> list[dict[str, Any]]:
+    """Return cached businesses optionally filtered by name or address keyword."""
+    kw = (keyword or "").strip().lower()
+    with get_db() as db:
+        rows = db.execute(
+            "SELECT payload_json, fetched_at FROM business_cache ORDER BY fetched_at DESC LIMIT 250"
+        ).fetchall()
+
+    matches: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            payload = json.loads(row["payload_json"])
+        except (ValueError, json.JSONDecodeError):
+            continue
+        if kw:
+            hay = f"{payload.get('name', '')} {payload.get('address', '')} {payload.get('category', '')}".lower()
+            if kw not in hay:
+                continue
+        matches.append(payload)
+        if len(matches) >= limit:
+            break
+    return matches

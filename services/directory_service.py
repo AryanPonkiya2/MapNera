@@ -84,6 +84,26 @@ def init_directory_db() -> None:
             )
             """
         )
+        db.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS business_contact_overrides (
+                id {id_col},
+                place_id TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                category TEXT,
+                address TEXT,
+                lat DOUBLE PRECISION,
+                lon DOUBLE PRECISION,
+                phone TEXT,
+                email TEXT,
+                website TEXT,
+                socials_json TEXT NOT NULL DEFAULT '{{}}',
+                opening_hours TEXT,
+                updated_by INTEGER,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
 
     ensure_default_admin()
 
@@ -290,13 +310,21 @@ def list_all_requests(status_filter: Optional[str] = None) -> list[dict[str, Any
 
 def get_request_stats() -> dict[str, int]:
     with get_db() as db:
-        counts = {"pending": 0, "approved": 0, "rejected": 0, "published": 0}
+        counts = {
+            "pending": 0,
+            "approved": 0,
+            "rejected": 0,
+            "published": 0,
+            "edited_companies": 0,
+        }
         for row in db.execute(
             "SELECT status, COUNT(*) AS cnt FROM business_requests GROUP BY status"
         ).fetchall():
             counts[row["status"]] = int(row["cnt"])
         pub = db.execute("SELECT COUNT(*) AS cnt FROM custom_businesses").fetchone()
         counts["published"] = int(pub["cnt"]) if pub else 0
+        ov = db.execute("SELECT COUNT(*) AS cnt FROM business_contact_overrides").fetchone()
+        counts["edited_companies"] = int(ov["cnt"]) if ov else 0
     return counts
 
 
@@ -514,20 +542,28 @@ def delete_custom_business(place_id: str) -> bool:
     return True
 
 
-def _custom_row_to_business(row: dict[str, Any]) -> dict[str, Any]:
-    raw_socials = json.loads(row.get("socials_json") or "{}")
-    formatted_socials: dict[str, dict[str, str]] = {}
+def _format_socials_dict(raw_socials: Any, source_label: str) -> dict[str, dict[str, str]]:
+    """Normalize stored social links dictionary with a source label."""
+    if not isinstance(raw_socials, dict):
+        return {}
+    formatted: dict[str, dict[str, str]] = {}
     for plat, val in raw_socials.items():
         if isinstance(val, dict) and val.get("url"):
-            formatted_socials[plat] = {
+            formatted[plat] = {
                 "url": val["url"],
-                "source_url": val.get("source_url") or "Admin Verified Submission",
+                "source_url": val.get("source_url") or source_label,
             }
         elif isinstance(val, str) and val.strip():
-            formatted_socials[plat] = {
+            formatted[plat] = {
                 "url": val.strip(),
-                "source_url": "Admin Verified Submission",
+                "source_url": source_label,
             }
+    return formatted
+
+
+def _custom_row_to_business(row: dict[str, Any]) -> dict[str, Any]:
+    raw_socials = json.loads(row.get("socials_json") or "{}")
+    formatted_socials = _format_socials_dict(raw_socials, "Admin Verified Submission")
 
     return {
         "place_id": row["place_id"],
@@ -560,6 +596,175 @@ def _custom_row_to_business(row: dict[str, Any]) -> dict[str, Any]:
         "verified_custom": True,
         "cached": False,
     }
+
+
+def _override_row_to_dict(row: dict[str, Any]) -> dict[str, Any]:
+    """Convert a business_contact_overrides row into a normalized dictionary."""
+    raw_socials = json.loads(row.get("socials_json") or "{}")
+    return {
+        "place_id": row["place_id"],
+        "name": row["name"],
+        "category": row.get("category") or "Business",
+        "address": row.get("address") or "",
+        "lat": float(row["lat"]) if row.get("lat") is not None else None,
+        "lon": float(row["lon"]) if row.get("lon") is not None else None,
+        "phone": row["phone"],
+        "email": row["email"],
+        "website": row["website"],
+        "socials": _format_socials_dict(raw_socials, "Admin Updated"),
+        "opening_hours": row["opening_hours"],
+        "updated_at": row["updated_at"],
+        "admin_edited": True,
+    }
+
+
+def update_custom_business_contacts(place_id: str, data: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Update or clear contact details on an existing custom_businesses entry."""
+    socials_json = json.dumps(data.get("socials") or {})
+    with get_db() as db:
+        row = db.execute(
+            "SELECT id, request_id FROM custom_businesses WHERE place_id = ?",
+            (place_id,),
+        ).fetchone()
+        if not row:
+            return None
+        db.execute(
+            """
+            UPDATE custom_businesses
+            SET phone = ?, email = ?, website = ?, socials_json = ?, opening_hours = ?
+            WHERE place_id = ?
+            """,
+            (
+                data.get("phone"),
+                data.get("email"),
+                data.get("website"),
+                socials_json,
+                data.get("opening_hours"),
+                place_id,
+            ),
+        )
+        if row["request_id"] is not None:
+            db.execute(
+                """
+                UPDATE business_requests
+                SET phone = ?, email = ?, website = ?, socials_json = ?, opening_hours = ?
+                WHERE id = ?
+                """,
+                (
+                    data.get("phone"),
+                    data.get("email"),
+                    data.get("website"),
+                    socials_json,
+                    data.get("opening_hours"),
+                    row["request_id"],
+                ),
+            )
+        updated_row = db.execute(
+            "SELECT * FROM custom_businesses WHERE place_id = ?", (place_id,)
+        ).fetchone()
+    return _custom_row_to_business(updated_row) if updated_row else None
+
+
+def upsert_contact_override(
+    place_id: str, admin_user_id: int, data: dict[str, Any]
+) -> dict[str, Any]:
+    """Create or update an authoritative admin contact override for any company."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    socials_json = json.dumps(data.get("socials") or {})
+    lat_val = float(data["lat"]) if data.get("lat") is not None else None
+    lon_val = float(data["lon"]) if data.get("lon") is not None else None
+
+    with get_db() as db:
+        db.execute(
+            """
+            INSERT INTO business_contact_overrides (
+                place_id, name, category, address, lat, lon,
+                phone, email, website, socials_json, opening_hours,
+                updated_by, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(place_id) DO UPDATE SET
+                name = COALESCE(NULLIF(excluded.name, ''), business_contact_overrides.name),
+                category = COALESCE(excluded.category, business_contact_overrides.category),
+                address = COALESCE(excluded.address, business_contact_overrides.address),
+                lat = COALESCE(excluded.lat, business_contact_overrides.lat),
+                lon = COALESCE(excluded.lon, business_contact_overrides.lon),
+                phone = excluded.phone,
+                email = excluded.email,
+                website = excluded.website,
+                socials_json = excluded.socials_json,
+                opening_hours = excluded.opening_hours,
+                updated_by = excluded.updated_by,
+                updated_at = excluded.updated_at
+            """,
+            (
+                place_id,
+                (data.get("name") or "Business").strip(),
+                data.get("category"),
+                data.get("address"),
+                lat_val,
+                lon_val,
+                data.get("phone"),
+                data.get("email"),
+                data.get("website"),
+                socials_json,
+                data.get("opening_hours"),
+                admin_user_id,
+                now_iso,
+            ),
+        )
+        row = db.execute(
+            "SELECT * FROM business_contact_overrides WHERE place_id = ?",
+            (place_id,),
+        ).fetchone()
+    return _override_row_to_dict(row)
+
+
+def get_contact_override(place_id: str) -> Optional[dict[str, Any]]:
+    """Return an admin contact override for place_id, if present."""
+    with get_db() as db:
+        row = db.execute(
+            "SELECT * FROM business_contact_overrides WHERE place_id = ?",
+            (place_id,),
+        ).fetchone()
+    return _override_row_to_dict(row) if row else None
+
+
+def get_contact_overrides_map(place_ids: list[str]) -> dict[str, dict[str, Any]]:
+    """Batch-fetch admin contact overrides keyed by place_id."""
+    clean_ids = [pid for pid in place_ids if pid]
+    if not clean_ids:
+        return {}
+    placeholders = ",".join("?" for _ in clean_ids)
+    with get_db() as db:
+        rows = db.execute(
+            f"SELECT * FROM business_contact_overrides WHERE place_id IN ({placeholders})",
+            clean_ids,
+        ).fetchall()
+    return {row["place_id"]: _override_row_to_dict(row) for row in rows}
+
+
+def list_contact_overrides() -> list[dict[str, Any]]:
+    """Return all admin-edited company contact overrides newest first."""
+    with get_db() as db:
+        rows = db.execute(
+            "SELECT * FROM business_contact_overrides ORDER BY updated_at DESC"
+        ).fetchall()
+    return [_override_row_to_dict(r) for r in rows]
+
+
+def delete_contact_override(place_id: str) -> bool:
+    """Delete an admin contact override so original provider contacts apply again."""
+    with get_db() as db:
+        existing = db.execute(
+            "SELECT id FROM business_contact_overrides WHERE place_id = ?",
+            (place_id,),
+        ).fetchone()
+        if not existing:
+            return False
+        db.execute(
+            "DELETE FROM business_contact_overrides WHERE place_id = ?", (place_id,)
+        )
+    return True
 
 
 def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:

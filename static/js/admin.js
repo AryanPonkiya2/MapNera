@@ -320,9 +320,12 @@
                   ${socials.length ? ` | Socials: ${escapeHtml(socials.join(", "))}` : ""}
                 </div>
               </div>
-              <div class="d-flex gap-2">
+              <div class="d-flex flex-wrap gap-2">
                 <button type="button" class="btn btn-xs btn-soft-primary js-pub-preview">
                   <i class="bi bi-geo-alt me-1"></i>Preview Pin
+                </button>
+                <button type="button" class="btn btn-xs btn-outline-primary js-pub-edit">
+                  <i class="bi bi-pencil-square me-1"></i>Edit Contacts
                 </button>
                 <button type="button" class="btn btn-xs btn-outline-danger js-pub-delete">
                   <i class="bi bi-trash me-1"></i>Remove from Map
@@ -343,6 +346,10 @@
         showPinPreview(biz.name, biz.lat, biz.lon);
       });
 
+      card.querySelector(".js-pub-edit").addEventListener("click", () => {
+        openEditContactsModal(biz);
+      });
+
       card.querySelector(".js-pub-delete").addEventListener("click", async () => {
         if (!window.confirm(`Remove "${biz.name}" from the live map?`)) {
           return;
@@ -361,7 +368,296 @@
     });
   }
 
+  const companySearchBar = document.getElementById("admin-company-search-bar");
+  const companySearchForm = document.getElementById("adm-company-search-form");
+  const companyQueryInput = document.getElementById("adm-company-query");
+  const companyLocationInput = document.getElementById("adm-company-location");
+  const companySavedBtn = document.getElementById("adm-company-saved-btn");
+  const companySearchBtn = document.getElementById("adm-company-search-btn");
+
+  const editContactsModalEl = document.getElementById("admin-edit-contacts-modal");
+  const editContactsModal = editContactsModalEl ? new bootstrap.Modal(editContactsModalEl) : null;
+  const editContactsForm = document.getElementById("admin-edit-contacts-form");
+  const editContactsErr = document.getElementById("adm-edit-error");
+  const editTitleEl = document.getElementById("adm-edit-title");
+  const editSubtitleEl = document.getElementById("adm-edit-subtitle");
+  const editPhoneEl = document.getElementById("adm-edit-phone");
+  const editEmailEl = document.getElementById("adm-edit-email");
+  const editWebsiteEl = document.getElementById("adm-edit-website");
+  const editHoursEl = document.getElementById("adm-edit-hours");
+  const editLinkedinEl = document.getElementById("adm-edit-linkedin");
+  const editInstagramEl = document.getElementById("adm-edit-instagram");
+  const editFacebookEl = document.getElementById("adm-edit-facebook");
+  const editTwitterEl = document.getElementById("adm-edit-twitter");
+  const editYoutubeEl = document.getElementById("adm-edit-youtube");
+  const editScanBtn = document.getElementById("adm-edit-scan-btn");
+  const editClearBtn = document.getElementById("adm-edit-clear-btn");
+  const editRevertBtn = document.getElementById("adm-edit-revert-btn");
+
+  let activeEditCompany = null;
+  let lastSearchedCompanies = [];
+
+  function extractSocialUrl(socials, plat) {
+    if (!socials || !socials[plat]) return "";
+    const val = socials[plat];
+    return typeof val === "string" ? val : val.url || "";
+  }
+
+  function populateEditContactsForm(biz, hasOverride) {
+    const contact = biz.contact || {};
+    const socials = biz.socials || {};
+    editTitleEl.textContent = `Edit Contacts — ${biz.name || "Company"}`;
+    editSubtitleEl.textContent = biz.address || biz.place_id || "";
+    editPhoneEl.value = contact.phone || biz.phone || "";
+    editEmailEl.value = contact.email || biz.email || "";
+    editWebsiteEl.value = biz.website || "";
+    editHoursEl.value = biz.opening_hours || "";
+    editLinkedinEl.value = extractSocialUrl(socials, "linkedin");
+    editInstagramEl.value = extractSocialUrl(socials, "instagram");
+    editFacebookEl.value = extractSocialUrl(socials, "facebook");
+    editTwitterEl.value = extractSocialUrl(socials, "twitter");
+    editYoutubeEl.value = extractSocialUrl(socials, "youtube");
+    if (editRevertBtn) {
+      editRevertBtn.classList.toggle("d-none", !hasOverride || Boolean(biz.verified_custom));
+    }
+  }
+
+  async function openEditContactsModal(seedBiz) {
+    if (!editContactsModal || !seedBiz?.place_id) return;
+    editContactsErr.classList.add("d-none");
+    activeEditCompany = { ...seedBiz };
+    populateEditContactsForm(seedBiz, Boolean(seedBiz.admin_edited));
+    editContactsModal.show();
+
+    try {
+      const resp = await fetch(`/api/admin/company-contacts/${encodeURIComponent(seedBiz.place_id)}`);
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (data.business && activeEditCompany?.place_id === seedBiz.place_id) {
+        activeEditCompany = data.business;
+        populateEditContactsForm(data.business, Boolean(data.has_override));
+      }
+    } catch (_) {
+      // Keep seed fields populated if enrichment request fails transiently.
+    }
+  }
+
+  function renderCompanyDirectory(items, headingText = "") {
+    if (!items || items.length === 0) {
+      requestsList.innerHTML = `
+        <div class="card control-card p-4 text-center text-muted small">
+          No matching companies found. Enter an area or company name above and click <strong>Search Companies</strong>.
+        </div>`;
+      return;
+    }
+
+    const headerHtml = headingText
+      ? `<div class="small text-muted fw-semibold px-1">${escapeHtml(headingText)} (${items.length})</div>`
+      : "";
+
+    requestsList.innerHTML =
+      headerHtml +
+      items
+        .map((biz) => {
+          const contact = biz.contact || {};
+          const phone = contact.phone || biz.phone;
+          const email = contact.email || biz.email;
+          const socials = Object.keys(biz.socials || {});
+          const badges = [];
+          if (biz.admin_edited) {
+            badges.push('<span class="badge text-bg-info"><i class="bi bi-pencil-fill me-1"></i>Admin Edited</span>');
+          }
+          if (biz.verified_custom) {
+            badges.push('<span class="verified-badge"><i class="bi bi-patch-check-fill"></i>Published</span>');
+          }
+          const hasCoords = biz.lat !== null && biz.lat !== undefined && (biz.lon !== undefined || biz.lng !== undefined);
+          return `
+            <div class="card control-card p-3" data-company-id="${escapeHtml(biz.place_id)}">
+              <div class="d-flex flex-wrap justify-content-between align-items-start gap-2">
+                <div class="flex-grow-1">
+                  <div class="d-flex flex-wrap align-items-center gap-2">
+                    <h3 class="h6 fw-bold mb-0">${escapeHtml(biz.name)}</h3>
+                    ${badges.join("")}
+                    <span class="result-category-pill">${escapeHtml(biz.category || "Business")}</span>
+                  </div>
+                  <div class="small text-muted mt-1">
+                    <i class="bi bi-geo-alt me-1"></i>${escapeHtml(biz.address || "Address unavailable")}
+                  </div>
+                  <div class="small text-secondary mt-1">
+                    <strong>Phone:</strong> ${escapeHtml(phone || "Not available")} &middot;
+                    <strong>Email:</strong> ${escapeHtml(email || "Not available")} &middot;
+                    <strong>Website:</strong> ${escapeHtml(biz.website || "Not available")}
+                    ${socials.length ? ` &middot; <strong>Socials:</strong> ${escapeHtml(socials.join(", "))}` : ""}
+                  </div>
+                </div>
+                <div class="d-flex flex-wrap gap-2">
+                  ${
+                    hasCoords
+                      ? '<button type="button" class="btn btn-xs btn-soft-primary js-co-preview"><i class="bi bi-geo-alt me-1"></i>Preview Pin</button>'
+                      : ""
+                  }
+                  <button type="button" class="btn btn-xs btn-primary js-co-edit">
+                    <i class="bi bi-pencil-square me-1"></i>Add / Edit Contacts
+                  </button>
+                  <button type="button" class="btn btn-xs btn-outline-danger js-co-clear">
+                    <i class="bi bi-trash me-1"></i>Remove Contacts
+                  </button>
+                  ${
+                    biz.admin_edited && !biz.verified_custom
+                      ? '<button type="button" class="btn btn-xs btn-outline-secondary js-co-revert"><i class="bi bi-arrow-counterclockwise me-1"></i>Revert</button>'
+                      : ""
+                  }
+                </div>
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+
+    requestsList.querySelectorAll("[data-company-id]").forEach((card) => {
+      const placeId = card.dataset.companyId;
+      const biz = items.find((b) => b.place_id === placeId);
+      if (!biz) return;
+
+      const prevBtn = card.querySelector(".js-co-preview");
+      if (prevBtn) {
+        prevBtn.addEventListener("click", () => {
+          showPinPreview(biz.name, biz.lat, biz.lon ?? biz.lng);
+        });
+      }
+
+      card.querySelector(".js-co-edit").addEventListener("click", () => {
+        openEditContactsModal(biz);
+      });
+
+      card.querySelector(".js-co-clear").addEventListener("click", async () => {
+        if (!window.confirm(`Remove all contact details (phone, email, website, socials, hours) for "${biz.name}"?`)) {
+          return;
+        }
+        await saveCompanyContactPayload(biz, {
+          name: biz.name,
+          category: biz.category,
+          address: biz.address,
+          lat: biz.lat,
+          lon: biz.lon ?? biz.lng,
+          phone: null,
+          email: null,
+          website: null,
+          opening_hours: null,
+          socials: {},
+        }, `Removed all contact details for "${biz.name}".`);
+      });
+
+      const revertBtn = card.querySelector(".js-co-revert");
+      if (revertBtn) {
+        revertBtn.addEventListener("click", async () => {
+          if (!window.confirm(`Revert "${biz.name}" back to original Geoapify / scraped contact data?`)) {
+            return;
+          }
+          await revertCompanyContacts(biz);
+        });
+      }
+    });
+  }
+
+  async function saveCompanyContactPayload(biz, payload, successMessage) {
+    const resp = await fetch(`/api/admin/company-contacts/${encodeURIComponent(biz.place_id)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      if (editContactsErr && editContactsModalEl?.classList.contains("show")) {
+        editContactsErr.textContent = data.error || "Could not update company contacts.";
+        editContactsErr.classList.remove("d-none");
+      } else {
+        showFeedback(data.error || "Could not update company contacts.", "danger");
+      }
+      return false;
+    }
+    if (editContactsModal && editContactsModalEl?.classList.contains("show")) {
+      editContactsModal.hide();
+    }
+    showFeedback(successMessage || `Updated contact details for "${biz.name}".`, "success");
+    await refreshActiveCompanyView();
+    return true;
+  }
+
+  async function revertCompanyContacts(biz) {
+    const resp = await fetch(`/api/admin/company-contacts/${encodeURIComponent(biz.place_id)}`, {
+      method: "DELETE",
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      showFeedback(data.error || "Could not revert contact details.", "danger");
+      return;
+    }
+    if (editContactsModal && editContactsModalEl?.classList.contains("show")) {
+      editContactsModal.hide();
+    }
+    showFeedback(`Reverted "${biz.name}" to original auto-fetched contacts.`, "info");
+    await refreshActiveCompanyView();
+  }
+
+  async function searchCompaniesInAdmin(useSavedOnly = false) {
+    const q = useSavedOnly ? "" : (companyQueryInput?.value.trim() || "");
+    const loc = useSavedOnly ? "" : (companyLocationInput?.value.trim() || "");
+    const params = new URLSearchParams();
+    if (q) params.set("q", q);
+    if (loc) params.set("location", loc);
+
+    if (companySearchBtn) {
+      companySearchBtn.disabled = true;
+      companySearchBtn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Searching...';
+    }
+    try {
+      const resp = await fetch(`/api/admin/companies/search?${params.toString()}`);
+      if (resp.status === 401 || resp.status === 403) {
+        dashboardSection.classList.add("d-none");
+        loginSection.classList.remove("d-none");
+        adminLogoutBtn.classList.add("d-none");
+        return;
+      }
+      const data = await resp.json();
+      if (!resp.ok) {
+        showFeedback(data.error || "Could not search companies.", "danger");
+        return;
+      }
+      const stats = data.stats || {};
+      statPending.textContent = String(stats.pending || 0);
+      statApproved.textContent = String(stats.approved || 0);
+      statRejected.textContent = String(stats.rejected || 0);
+      statPublished.textContent = String(stats.published || 0);
+
+      lastSearchedCompanies = data.businesses || [];
+      const title = loc ? `Companies in ${loc}${q ? ` matching "${q}"` : ""}` : "Saved & Cached Companies";
+      renderCompanyDirectory(lastSearchedCompanies, title);
+    } finally {
+      if (companySearchBtn) {
+        companySearchBtn.disabled = false;
+        companySearchBtn.innerHTML = '<i class="bi bi-search me-1"></i>Search Companies';
+      }
+    }
+  }
+
+  async function refreshActiveCompanyView() {
+    if (currentStatusFilter === "contacts") {
+      await searchCompaniesInAdmin(!lastSearchedCompanies.length && !companyLocationInput?.value.trim());
+    } else {
+      await loadAdminRequests();
+    }
+  }
+
   async function loadAdminRequests() {
+    if (companySearchBar) {
+      companySearchBar.classList.toggle("d-none", currentStatusFilter !== "contacts");
+    }
+    if (currentStatusFilter === "contacts") {
+      await searchCompaniesInAdmin(false);
+      return;
+    }
+
     const endpoint =
       currentStatusFilter === "published"
         ? "/api/admin/custom-businesses"
@@ -391,6 +687,120 @@
     } else {
       renderRequests(data.requests || []);
     }
+  }
+
+  if (companySearchForm) {
+    companySearchForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      await searchCompaniesInAdmin(false);
+    });
+  }
+
+  if (companySavedBtn) {
+    companySavedBtn.addEventListener("click", async () => {
+      if (companyQueryInput) companyQueryInput.value = "";
+      await searchCompaniesInAdmin(true);
+    });
+  }
+
+  if (editScanBtn) {
+    editScanBtn.addEventListener("click", async () => {
+      const website = editWebsiteEl.value.trim();
+      if (!website) {
+        editContactsErr.textContent = "Enter an official website URL first to scan contacts.";
+        editContactsErr.classList.remove("d-none");
+        return;
+      }
+      editContactsErr.classList.add("d-none");
+      editScanBtn.disabled = true;
+      try {
+        const resp = await fetch("/api/admin/scrape-website", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ website }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          editContactsErr.textContent = data.error || "Website scan failed.";
+          editContactsErr.classList.remove("d-none");
+          return;
+        }
+        const sc = data.scraped || {};
+        if (sc.emails?.length && !editEmailEl.value.trim()) editEmailEl.value = sc.emails[0];
+        if (sc.phones?.length && !editPhoneEl.value.trim()) editPhoneEl.value = sc.phones[0];
+        if (sc.socials?.linkedin?.url && !editLinkedinEl.value.trim()) editLinkedinEl.value = sc.socials.linkedin.url;
+        if (sc.socials?.instagram?.url && !editInstagramEl.value.trim()) editInstagramEl.value = sc.socials.instagram.url;
+        if (sc.socials?.facebook?.url && !editFacebookEl.value.trim()) editFacebookEl.value = sc.socials.facebook.url;
+        if (sc.socials?.twitter?.url && !editTwitterEl.value.trim()) editTwitterEl.value = sc.socials.twitter.url;
+        if (sc.socials?.youtube?.url && !editYoutubeEl.value.trim()) editYoutubeEl.value = sc.socials.youtube.url;
+      } finally {
+        editScanBtn.disabled = false;
+      }
+    });
+  }
+
+  if (editContactsForm) {
+    editContactsForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!activeEditCompany) return;
+      editContactsErr.classList.add("d-none");
+      const payload = {
+        name: activeEditCompany.name,
+        category: activeEditCompany.category,
+        address: activeEditCompany.address,
+        lat: activeEditCompany.lat,
+        lon: activeEditCompany.lon ?? activeEditCompany.lng,
+        phone: editPhoneEl.value.trim() || null,
+        email: editEmailEl.value.trim() || null,
+        website: editWebsiteEl.value.trim() || null,
+        opening_hours: editHoursEl.value.trim() || null,
+        linkedin: editLinkedinEl.value.trim() || null,
+        instagram: editInstagramEl.value.trim() || null,
+        facebook: editFacebookEl.value.trim() || null,
+        twitter: editTwitterEl.value.trim() || null,
+        youtube: editYoutubeEl.value.trim() || null,
+      };
+      await saveCompanyContactPayload(
+        activeEditCompany,
+        payload,
+        `Saved updated contact details for "${activeEditCompany.name}" (live for all users).`
+      );
+    });
+  }
+
+  if (editClearBtn) {
+    editClearBtn.addEventListener("click", async () => {
+      if (!activeEditCompany) return;
+      if (!window.confirm(`Remove all contact details for "${activeEditCompany.name}"?`)) {
+        return;
+      }
+      await saveCompanyContactPayload(
+        activeEditCompany,
+        {
+          name: activeEditCompany.name,
+          category: activeEditCompany.category,
+          address: activeEditCompany.address,
+          lat: activeEditCompany.lat,
+          lon: activeEditCompany.lon ?? activeEditCompany.lng,
+          phone: null,
+          email: null,
+          website: null,
+          opening_hours: null,
+          socials: {},
+        },
+        `Removed all contact details for "${activeEditCompany.name}".`
+      );
+    });
+  }
+
+  if (editRevertBtn) {
+    editRevertBtn.addEventListener("click", async () => {
+      if (!activeEditCompany) return;
+      if (!window.confirm(`Revert "${activeEditCompany.name}" back to original Geoapify / scraped contact data?`)) {
+        return;
+      }
+      await revertCompanyContacts(activeEditCompany);
+    });
   }
 
   loginForm.addEventListener("submit", async (e) => {
